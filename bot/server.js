@@ -94,7 +94,6 @@ app.get("/health", (req, res) => {
 // CONFIRMAR PAGO - ADMINISTRACIÓN
 // --------------------------------------------------
 
-
 app.post("/admin/confirm-payment", async (req, res) => {
   try {
     const adminKey = req.headers["x-admin-key"];
@@ -120,35 +119,93 @@ app.post("/admin/confirm-payment", async (req, res) => {
 
     console.log(`🔎 Solicitud de confirmación para ${folio}`);
 
-    // Confirmar directamente en Supabase
-    const reservation = await confirmarPagoEnReserva(folio);
+    // 1. Confirmar el pago.
+    // Si ya estaba confirmado, permitir recuperar el voucher.
+    let reservation;
+
+    try {
+      reservation = await confirmarPagoEnReserva(folio);
+    } catch (confirmError) {
+      const existingReservation = await obtenerReservaPorFolio(folio);
+
+      if (existingReservation.estado_pago !== "confirmado") {
+        throw confirmError;
+      }
+
+      reservation = existingReservation;
+
+      console.log("ℹ️ El pago ya estaba confirmado:", folio);
+    }
 
     console.log(`🟢 PAGO CONFIRMADO: ${reservation.folio}`);
 
-    return res.json({
-      ok: true,
-      message: "Pago confirmado correctamente",
-      folio: reservation.folio,
-      status: reservation.estado_pago,
-      name: reservation.nombre_cliente,
-      seller: "Cenotes Experience Tulum",
-      phone: "56 6568 9052",
-      date: reservation.fecha_visita,
-      people: reservation.personas,
-      experience: reservation.experiencia,
-      total: reservation.total_mxn,
-      deposit: reservation.anticipo_mxn,
-      balance: reservation.saldo_mxn,
-      comprobante: reservation.comprobante,
-      voucherStatus: reservation.voucher_estado
-    });
+    // 2. Generar o recuperar el voucher en Supabase
+    let storagePath;
+
+    try {
+      storagePath = await generarYRegistrarVoucher(folio);
+
+      // 3. Crear enlace temporal de descarga
+      const downloadUrl = await obtenerUrlDescargaVoucher(storagePath);
+
+      // Consultar el estado actualizado
+      const currentReservation = await obtenerReservaPorFolio(folio);
+
+      return res.json({
+        ok: true,
+        paymentConfirmed: true,
+        message: "Pago confirmado. Voucher listo para descarga manual.",
+        folio: reservation.folio,
+        status: reservation.estado_pago,
+        name: reservation.nombre_cliente,
+        seller: "Cenotes Experience Tulum",
+        phone: "56 6568 9052",
+        date: reservation.fecha_visita,
+        people: reservation.personas,
+        experience: reservation.experiencia,
+        total: reservation.total_mxn,
+        deposit: reservation.anticipo_mxn,
+        balance: reservation.saldo_mxn,
+        comprobante: reservation.comprobante,
+        voucherStatus: currentReservation.voucher_estado,
+        deliveryMode: "manual",
+        downloadUrl,
+        downloadExpiresIn: 300
+      });
+
+    } catch (voucherError) {
+      console.error(
+        "⚠️ Pago confirmado, pero hubo un problema con el voucher:",
+        voucherError
+      );
+
+      let currentReservation = null;
+
+      try {
+        currentReservation = await obtenerReservaPorFolio(folio);
+      } catch (readError) {
+        console.error(
+          "❌ No se pudo consultar el estado del voucher:",
+          readError
+        );
+      }
+
+      return res.status(202).json({
+        ok: true,
+        paymentConfirmed: true,
+        message: "Pago confirmado. El voucher requiere revisión.",
+        folio: reservation.folio,
+        status: reservation.estado_pago,
+        voucherStatus:
+          currentReservation?.voucher_estado || "requiere_revision",
+        voucherError: voucherError.message
+      });
+    }
 
   } catch (error) {
     console.error("❌ Error confirmando pago:", error);
 
-    if (
-      error.message?.includes("No se encontró una reserva")
-    ) {
+    if (error.message?.includes("No se encontró una reserva")) {
       return res.status(409).json({
         ok: false,
         error: error.message
@@ -161,6 +218,7 @@ app.post("/admin/confirm-payment", async (req, res) => {
     });
   }
 });
+
 
 // ----------------------------------------------------
 // VERIFICACIÓN DEL WEBHOOK DE META
@@ -1207,7 +1265,25 @@ async function descargarVoucherDeSupabase(
 
   return outputPath;
 }
+async function obtenerUrlDescargaVoucher(storagePath) {
+  if (!storagePath) {
+    throw new Error("No existe la ruta del voucher.");
+  }
 
+  const { data, error } = await supabase.storage
+    .from("cet-documentos")
+    .createSignedUrl(storagePath, 300);
+
+  if (error) {
+    throw error;
+  }
+
+  if (!data?.signedUrl) {
+    throw new Error("No se pudo crear el enlace de descarga.");
+  }
+
+  return data.signedUrl;
+}
 async function generarYRegistrarVoucher(folio) {
   let filePath = null;
   let generacionReclamada = false;
@@ -1585,10 +1661,120 @@ async function enviarVoucherAlCliente(folio) {
   }
 }
 
-app.post("/webhook/2chat", async (req, res) => {
-  // Respondemos inmediatamente a 2Chat
-  res.sendStatus(200);
+// --------------------------------------------------
+// REINTENTAR ENVÍO DE VOUCHER - ADMINISTRACIÓN
+// --------------------------------------------------
 
+
+app.post("/admin/retry-voucher", async (req, res) => {
+  try {
+    const adminKey = req.headers["x-admin-key"];
+    const folio = String(req.body?.folio || "").trim();
+
+    // Verificar clave administrativa
+    if (!ADMIN_KEY || !adminKey || adminKey !== ADMIN_KEY) {
+      return res.status(401).json({
+        ok: false,
+        error: "No autorizado"
+      });
+    }
+
+    // Validar folio
+    if (!folio) {
+      return res.status(400).json({
+        ok: false,
+        error: "Falta el folio"
+      });
+    }
+
+    console.log(`🔄 Solicitud de recuperación de voucher: ${folio}`);
+
+    // Consultar la reserva sin modificar el pago
+    const reservation = await obtenerReservaPorFolio(folio);
+
+    if (reservation.estado_pago !== "confirmado") {
+      return res.status(409).json({
+        ok: false,
+        error: "El pago no está confirmado.",
+        folio
+      });
+    }
+
+    // No intervenir en procesos activos o envíos inciertos
+    if (
+      reservation.voucher_estado === "generando" ||
+      reservation.voucher_estado === "enviando"
+    ) {
+      return res.status(409).json({
+        ok: false,
+        folio,
+        voucherStatus: reservation.voucher_estado,
+        message: "El proceso requiere revisión antes de recuperarse."
+      });
+    }
+
+    // Si ya fue enviado mediante Meta, no duplicar el envío
+    if (reservation.voucher_estado === "enviado") {
+      return res.json({
+        ok: true,
+        alreadySent: true,
+        folio,
+        voucherStatus: "enviado",
+        messageId: reservation.voucher_message_id,
+        message: "El voucher ya fue enviado anteriormente."
+      });
+    }
+
+    // Generar o recuperar el voucher almacenado
+    const storagePath = await generarYRegistrarVoucher(folio);
+
+    // Crear enlace temporal de descarga
+    const downloadUrl = await obtenerUrlDescargaVoucher(storagePath);
+
+    // Consultar estado actualizado
+    const currentReservation = await obtenerReservaPorFolio(folio);
+
+    return res.json({
+      ok: true,
+      folio,
+      voucherStatus: currentReservation.voucher_estado,
+      deliveryMode: "manual",
+      downloadUrl,
+      downloadExpiresIn: 300,
+      message: "Voucher recuperado. Listo para descargar y enviar manualmente."
+    });
+
+  } catch (error) {
+    console.error(
+      "❌ Error en recuperación de voucher:",
+      error
+    );
+
+    let currentReservation = null;
+
+    try {
+      currentReservation = await obtenerReservaPorFolio(
+        String(req.body?.folio || "").trim()
+      );
+    } catch (readError) {
+      console.error("No se pudo consultar el estado actual:", readError);
+    }
+
+    return res.status(202).json({
+      ok: false,
+      paymentConfirmed:
+        currentReservation?.estado_pago === "confirmado",
+      folio: currentReservation?.folio || null,
+      voucherStatus:
+        currentReservation?.voucher_estado || "desconocido",
+      error: error.message,
+      message: "No se completó la recuperación. Revisa el estado antes de intentar nuevamente."
+    });
+  }
+});
+
+app.post("/webhook/2chat", async (req, res) => {
+  res.sendStatus(200);
   try {
     console.log("📨 Evento recibido desde 2Chat:");
     console.log(JSON.stringify(req.body, null, 2));
