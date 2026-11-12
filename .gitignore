@@ -12,3 +12,8 @@ npm-debug.log*
 .DS_Store
 
 bot/server.js.backup
+
+# Respaldos del bot
+bot/*.bak
+bot/*.bak-*
+bot/*.backup
