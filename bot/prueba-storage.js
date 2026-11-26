@@ -1,7 +1,8 @@
-
 import { supabase } from "./supabase.js";
+import { randomUUID } from "node:crypto";
 
-const testPath = "pruebas/TEST-CET-STORAGE.pdf";
+const filename = `TEST-CET-STORAGE-${randomUUID()}.pdf`;
+const testPath = `pruebas/${filename}`;
 
 // PDF mínimo de prueba, sin datos personales.
 const pdf = Buffer.from(
@@ -10,50 +11,58 @@ const pdf = Buffer.from(
 );
 
 async function probarStorage() {
-  console.log("🐢 Iniciando prueba de Storage CET...");
+  let uploaded = false;
 
-  const { data, error } = await supabase.storage
-    .from("cet-documentos")
-    .upload(testPath, pdf, {
-      contentType: "application/pdf",
-      upsert: false
-    });
+  try {
+    console.log("🐢 Iniciando prueba de Storage CET...");
 
-  if (error) {
-    console.error("❌ Error al subir:", error.message);
+    const { data, error } = await supabase.storage
+      .from("cet-documentos")
+      .upload(testPath, pdf, {
+        contentType: "application/pdf",
+        upsert: false
+      });
+
+    if (error) throw error;
+
+    uploaded = true;
+    console.log("✅ Archivo subido:", data.path);
+
+    const { data: files, error: listError } =
+      await supabase.storage
+        .from("cet-documentos")
+        .list("pruebas", { search: filename });
+
+    if (listError) throw listError;
+
+    if (!files?.some(file => file.name === filename)) {
+      throw new Error("No se encontró el archivo en Storage.");
+    }
+
+    console.log("✅ Archivo verificado en el bucket.");
+    console.log("🎉 PRUEBA DE STORAGE CET COMPLETADA.");
+
+  } catch (error) {
+    console.error("❌ Error en la prueba:", error.message);
     process.exitCode = 1;
-    return;
+
+  } finally {
+    if (uploaded) {
+      const { error } = await supabase.storage
+        .from("cet-documentos")
+        .remove([testPath]);
+
+      if (error) {
+        console.error("❌ No se pudo eliminar el archivo:", error.message);
+        process.exitCode = 1;
+      } else {
+        console.log("🧹 Archivo temporal eliminado.");
+      }
+    }
   }
-
-  console.log("✅ Archivo subido:", data.path);
-
-  const { data: files, error: listError } = await supabase.storage
-    .from("cet-documentos")
-    .list("pruebas");
-
-  if (listError || !files?.some(file => file.name === "TEST-CET-STORAGE.pdf")) {
-    console.error("❌ No pudimos verificar el archivo:", listError);
-    process.exitCode = 1;
-    return;
-  }
-
-  console.log("✅ Archivo verificado en el bucket privado.");
-
-  const { error: deleteError } = await supabase.storage
-    .from("cet-documentos")
-    .remove([testPath]);
-
-  if (deleteError) {
-    console.error("❌ No se pudo eliminar el archivo:", deleteError.message);
-    process.exitCode = 1;
-    return;
-  }
-
-  console.log("🧹 Archivo de prueba eliminado.");
-  console.log("🎉 PRUEBA DE STORAGE CET COMPLETADA.");
 }
 
 probarStorage().catch(error => {
-  console.error("❌ Error inesperado:", error);
+  console.error("❌ Error inesperado:", error.message);
   process.exitCode = 1;
 });

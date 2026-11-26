@@ -26,35 +26,36 @@ app.use(express.json());
 const PORT = process.env.PORT || 3000;
 const clientState = new Map();
 const processedMessages = new Set();
+const processingMessages = new Set();
 const VERIFY_TOKEN = process.env.VERIFY_TOKEN;
 const WHATSAPP_TOKEN = process.env.WHATSAPP_TOKEN;
 const PHONE_NUMBER_ID = process.env.PHONE_NUMBER_ID;
 const ADMIN_KEY = process.env.ADMIN_KEY;
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-
 const FOLIO_FILE = path.join(__dirname, "folio.json");
+
 function normalizePhone(phone) {
   let digits = String(phone ?? "").replace(/\D/g, "");
 
-  // Si recibe 10 dígitos nacionales, agrega el código de México.
+  // Si recibe 10 dígitos mexicanos, agrega el código de México.
   if (/^\d{10}$/.test(digits)) {
     digits = "52" + digits;
   }
 
-  // Convierte el formato móvil antiguo 521 al actual 52.
+  // Convierte el formato mexicano antiguo 521 al actual 52.
   if (digits.startsWith("521") && digits.length === 13) {
     digits = "52" + digits.slice(3);
   }
 
-  // Validar formato mexicano: 52 + 10 dígitos.
-  if (!/^52\d{10}$/.test(digits)) {
-    throw new Error("Número mexicano inválido. Se requieren 10 dígitos.");
+  // Acepta números internacionales de 8 a 15 dígitos.
+  if (!/^[1-9]\d{7,14}$/.test(digits)) {
+    throw new Error("Número telefónico inválido.");
   }
 
   return digits;
 }
+
 function getNextFolio() {
   let lastFolio = 0;
 
@@ -253,6 +254,8 @@ app.get("/webhook", (req, res) => {
 
 app.post("/webhook", async (req, res) => {
 
+console.log("📩 POST WEBHOOK RECIBIDO DESDE META");
+
   // Respondemos rápido a Meta para evitar reintentos.
   res.sendStatus(200);
 
@@ -266,11 +269,17 @@ if (!message) {
 }
 
 if (processedMessages.has(message.id)) {
-  console.log("🔁 Mensaje duplicado ignorado:", message.id);
+  console.log("🔁 Mensaje ya procesado, ignorado:", message.id);
   return;
 }
 
-processedMessages.add(message.id);
+if (processingMessages.has(message.id)) {
+  console.log("⏳ Mensaje actualmente en proceso:", message.id);
+  return;
+}
+
+processingMessages.add(message.id);
+console.log("📞 Número recibido desde Meta:", message.from);
 
 let from = normalizePhone(message.from);
 
@@ -394,7 +403,7 @@ if (messageType === "image" || messageType === "document") {
       console.log("📋 Folio:", state.folio);
       console.log("📁 Ruta privada:", storagePath);
 
-    } catch (error) {
+         } catch (error) {
 
       console.error(
         "❌ Error procesando comprobante:",
@@ -1182,6 +1191,8 @@ async function uploadVoucherToSupabase(folio, filePath) {
     throw listError;
   }
 
+
+
   const existingFile = (files || []).find(
     file => file.name === filename
   );
@@ -1224,6 +1235,88 @@ async function uploadVoucherToSupabase(folio, filePath) {
   }
 
   console.log("🎟️ Voucher almacenado:", data.path);
+
+  return data.path;
+}
+
+async function uploadComprobanteToSupabase(
+  folio,
+  mediaId,
+  buffer,
+  mimeType
+) {
+  // 1. Validar los datos recibidos.
+  if (
+    !folio ||
+    !/^[A-Za-z0-9_-]+$/.test(folio) ||
+    !mediaId ||
+    !/^[A-Za-z0-9_-]+$/.test(String(mediaId)) ||
+    !Buffer.isBuffer(buffer)
+  ) {
+    throw new Error("Datos incompletos o inválidos para guardar el comprobante.");
+  }
+
+  // 2. Validar tamaño.
+  if (!buffer.length) {
+    throw new Error("El comprobante está vacío.");
+  }
+
+  if (buffer.length > 10 * 1024 * 1024) {
+    throw new Error("El comprobante supera los 10 MB.");
+  }
+
+  // 3. Validar el tipo MIME y el contenido real.
+  const signatures = {
+    "image/jpeg": {
+      extension: "jpg",
+      valid: buffer.length >= 3 &&
+        buffer[0] === 0xFF &&
+        buffer[1] === 0xD8 &&
+        buffer[2] === 0xFF
+    },
+    "image/png": {
+      extension: "png",
+      valid: buffer.length >= 8 &&
+        buffer.subarray(0, 8).equals(
+          Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+        )
+    },
+    "application/pdf": {
+      extension: "pdf",
+      valid: buffer.length >= 5 &&
+        buffer.subarray(0, 5).toString() === "%PDF-"
+    }
+  };
+
+  const format = signatures[mimeType];
+
+  if (!format || !format.valid) {
+    throw new Error(
+      "El formato declarado no coincide con el contenido del archivo."
+    );
+  }
+
+  // 4. Preparar almacenamiento privado.
+  const bucket = supabase.storage.from("cet-documentos");
+
+  const filename = `comprobante-${mediaId}.${format.extension}`;
+  const storagePath = `${folio}/${filename}`;
+
+  // 5. Subir sin sobrescribir archivos anteriores.
+  const { data, error } = await bucket.upload(
+    storagePath,
+    buffer,
+    {
+      contentType: mimeType,
+      upsert: false
+    }
+  );
+
+  if (error) {
+    throw error;
+  }
+
+  console.log("📎 Comprobante almacenado:", data.path);
 
   return data.path;
 }
@@ -1773,39 +1866,6 @@ app.post("/admin/retry-voucher", async (req, res) => {
   }
 });
 
-app.post("/webhook/2chat", async (req, res) => {
-  res.sendStatus(200);
-  try {
-    console.log("📨 Evento recibido desde 2Chat:");
-    console.log(JSON.stringify(req.body, null, 2));
-
-    const event = req.body;
-
-    // Solo procesamos mensajes recibidos de clientes
-    if (event.sent_by !== "user") {
-      console.log("ℹ️ Evento ignorado: no viene de un cliente");
-      return;
-    }
-    const from = event.remote_phone_number;
-    const message = event.message?.text?.trim();
-
-    if (!from || !message) {
-      console.log("⚠️ Evento sin teléfono o sin texto");
-      return;
-    }
-
-    console.log("📱 Cliente:", from);
-    console.log("💬 Mensaje:", message.toLowerCase());
-
-    // Por ahora solo probamos recepción
-    if (message.toLowerCase() === "english") {
-      console.log("✅ ENGLISH recibido correctamente desde 2Chat");
-    }
-
-  } catch (error) {
-    console.error("❌ Error procesando webhook de 2Chat:", error);
-  }
-});
 // ----------------------------------------------------
 // INICIAR SERVIDOR
 // ----------------------------------------------------
