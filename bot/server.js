@@ -939,7 +939,7 @@ return `🇲🇽 ¡Perfecto! Continuaremos en español. 😊
 🐢 Escribe el nombre o número de la experiencia que te interesa y te compartimos sus precios y detalles. 💦`;
   }
 
-  // BASIC
+    // BASIC
 
   if (
     text === "1" ||
@@ -948,16 +948,22 @@ return `🇲🇽 ¡Perfecto! Continuaremos en español. 😊
     text === "básico"
   ) {
 
+    // Guardar el estado de la reserva
+    state.experience = "BASIC";
+    state.location = "CASA TORTUGA";
+    state.language = state.language || "ES";
+    state.step = "NAME";
+
     if (state.language === "EN") {
 
-  return `🐢 BASIC — CASA TORTUGA
+      return `🐢 BASIC — CASA TORTUGA
 
 ✅ Guided tour through 4 cenotes
 🌊 2 open cenotes + 2 cave cenotes
 🦺 Life jacket
 👨‍🏫 Certified guide
 
-state.experience =🏷️ Box office price: $650 MXN
+🏷️ Box office price: $650 MXN
 🔥 SPECIAL PRICE: $350 MXN per person
 
 To continue with your reservation, please send us:
@@ -965,10 +971,9 @@ To continue with your reservation, please send us:
 👤 Full name
 👥 Number of guests
 📅 Visit date`;
+    }
 
-}
-
-return `🐢 BASIC — CASA TORTUGA
+    return `🐢 BASIC — CASA TORTUGA
 
 ✅ Recorrido guiado por 4 cenotes
 🌊 2 abiertos + 2 tipo cueva
@@ -983,8 +988,7 @@ Para continuar con tu reserva, envíanos:
 👤 Nombre y apellido
 👥 Número de personas
 📅 Fecha de visita`;
-}
-
+  }
 
   // SILVER
 
