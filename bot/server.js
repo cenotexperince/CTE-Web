@@ -259,10 +259,15 @@ console.log("📩 POST WEBHOOK RECIBIDO DESDE META");
   // Respondemos rápido a Meta para evitar reintentos.
   res.sendStatus(200);
 
+  let messageId = null;
+  let ownsProcessingLock = false;
+  let processingCompleted = false;
+
   try {
     const body = req.body;
 
     const message = body?.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
+    messageId = message?.id || null;
 
 if (!message) {
   return;
@@ -279,6 +284,7 @@ if (processingMessages.has(message.id)) {
 }
 
 processingMessages.add(message.id);
+ownsProcessingLock = true;
 console.log("📞 Número recibido desde Meta:", message.from);
 
 let from = normalizePhone(message.from);
@@ -375,6 +381,7 @@ if (messageType === "image" || messageType === "document") {
         "Por favor, vuelve a enviarlo. 😊"
       );
 
+      processingCompleted = true;
       return;
     }
 
@@ -431,6 +438,7 @@ if (messageType === "image" || messageType === "document") {
         "Nuestro equipo revisará el inconveniente. Por favor, no realices otro depósito."
       );
 
+      processingCompleted = true;
       return;
     }
 
@@ -459,6 +467,7 @@ if (messageType === "image" || messageType === "document") {
       `Nuestro equipo lo revisará y, una vez confirmado tu depósito, te enviaremos tu voucher de reserva. 🌴🐢`
     );
 
+    processingCompleted = true;
     return;
   }
 
@@ -472,10 +481,14 @@ if (messageType === "image" || messageType === "document") {
     "Para poder asociarlo correctamente a una reserva, primero necesitamos tener tu folio de reserva. 😊"
   );
 
+  processingCompleted = true;
   return;
 }
 
-if (!text) return;
+if (!text) {
+  processingCompleted = true;
+  return;
+}
 
 
     console.log(`📱 Cliente: ${from}`);
@@ -521,6 +534,7 @@ if (
     const reply = await getReply(text, from, rawText);
 
     await sendWhatsAppMessage(from, reply);
+    processingCompleted = true;
 
   } catch (error) {
 
@@ -528,6 +542,31 @@ if (
       "❌ Error procesando webhook:",
       error
     );
+
+  } finally {
+
+    if (ownsProcessingLock) {
+      processingMessages.delete(messageId);
+
+      if (processingCompleted) {
+        processedMessages.add(messageId);
+
+        if (processedMessages.size > 5000) {
+          const oldestMessageId =
+            processedMessages.values().next().value;
+
+          processedMessages.delete(oldestMessageId);
+        }
+
+        console.log("✅ Mensaje procesado:", messageId);
+
+      } else {
+        console.error(
+          "⚠️ Mensaje liberado sin marcar como procesado:",
+          messageId
+        );
+      }
+    }
 
   }
 });
